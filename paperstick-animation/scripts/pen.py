@@ -1,10 +1,13 @@
-"""PaperStick v1.3 • restored dip pen. Width and worn edges, no fill tones."""
+"""PaperStick 1.4 — single-stroke Gaussian ink on fixed paper."""
 
 import cairocffi as ca, random, zlib, numpy as np
 from math import *
 from functools import lru_cache
 from contextlib import contextmanager
-from PIL import Image
+import ctypes as ct
+from pathlib import Path
+import subprocess
+import tempfile
 
 W = 1
 
@@ -50,14 +53,24 @@ def at(x=0, y=0, r=0, z=1, flip=False, sy=None):
 
 
 @contextmanager
-def camera(x=540, y=540, z=1, r=0, clip=True):
+def camera(x=None, y=540, z=1, r=0, clip=True):
+    """Match the Cairo knockout and native ink clips at the caption margins."""
+    global clip_rows
+    previous = clip_rows
     c.save()
-    if clip:
-        c.rectangle(0, 115, 1080, 780)
-        c.clip()
-    with at(540, 540, r, z), at(-x, -y):
-        yield
-    c.restore()
+    try:
+        if clip:
+            clip_rows = (115, 895)
+            dll.clipping(*clip_rows)
+            c.rectangle(0, 115, canvas_width, 780)
+            c.clip()
+        mid = canvas_width / 2
+        with at(mid, 540, r, z), at(-(mid if x is None else x), -y):
+            yield
+    finally:
+        c.restore()
+        clip_rows = previous
+        dll.clipping(*previous)
 
 
 @contextmanager
@@ -94,114 +107,103 @@ def trace(ps):
         x, y = v[-2:]
 
 
-def P(*ps, w=3, f=None, j=1, close=False):
+def _native_ink():
+    """Build once per process in a private directory, even on read-only installs."""
+    src = Path(__file__).resolve().with_name("ink.cpp")
+    with tempfile.TemporaryDirectory(prefix="paperstick-") as tmp:
+        lib = Path(tmp) / "ink.so"
+        try:
+            subprocess.run(
+                [
+                    "g++",
+                    "-std=c++17",
+                    "-O3",
+                    "-ffast-math",
+                    "-fPIC",
+                    "-shared",
+                    str(src),
+                    "-o",
+                    str(lib),
+                ],
+                check=True,
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError("PaperStick needs g++ with C++17 support") from exc
+        return ct.CDLL(str(lib))
+
+
+dll = _native_ink()
+D = ct.c_double
+I = ct.c_int
+dp = ct.POINTER(D)
+dll.sheet.argtypes = [ct.c_void_p, I, I]
+dll.clipping.argtypes = [I, I]
+dll.stroke.argtypes = [dp, D, D, I, dp, D, D, dp, I]
+dll.prepare.argtypes = [dp, I, D, D]
+dll.markline.argtypes = [I]
+dll.stats.restype = ct.c_longlong
+dll.reink.argtypes = []
+for _fn in (dll.sheet, dll.clipping, dll.stroke, dll.prepare, dll.markline, dll.reink):
+    _fn.restype = None
+
+
+@lru_cache(60000)
+def values(seed):
+    return (D * 20)(*rand(seed))
+
+
+def P(*ps, w=3, f=None, j=1, close=False, simple=False, rear=False, join=None):
+    """Mark selected background paths with rear. Signed join lengths at a
+    white mask apply at entry and exit in the direction of the rear path."""
     global count
-    count += 1
+    if join is not None and (
+        not f or len(join) != 2 or not all(isfinite(n) and abs(n) <= 1920 for n in join)
+    ):
+        raise ValueError("join requires a filled outline and two signed pixel lengths")
+    if not simple:
+        count += 1
     if f:
         trace(ps)
         c.close_path()
         c.set_source_rgb(1, 1, 1)
+        if join:
+            # Flatten the actual foreground mask in screen coordinates.
+            c.save()
+            c.identity_matrix()
+            edge = [v for op, pt in c.copy_path_flat() if op in (0, 1) for v in pt]
+            c.restore()
+            surf.flush()
+            dll.prepare((D * len(edge))(*edge), len(edge) // 2, *join)
+            surf.mark_dirty()
         c.fill()
+        if join:
+            surf.flush()
+            dll.reink()
+            surf.mark_dirty()
         close = True
     if not w:
         return
-    c.set_source_rgb(0, 0, 0)
     if close and ps[0] != ps[-1][-2:]:
         ps = (*ps, ps[0])
     x, y = ps[0]
-    for seg, v in enumerate(ps[1:]):
-        u, h = v[-2:]
-        dx = u - x
-        dy = h - y
-        d = hypot(dx, dy)
-        if d < 0.01:
-            x, y = u, h
-            continue
-        R = rand(key * 7933 + count * 391 + seg * 4073)
-        ax = ay = bx = by = 0
-        mx = dx
-        my = dy
-        if len(v) == 4:
-            mx = 2 * (v[0] - x)
-            my = 2 * (v[1] - y)
-            bx = dx - mx
-            by = dy - my
-        if len(v) == 6:
-            mx = 3 * (v[0] - x)
-            my = 3 * (v[1] - y)
-            bx = 3 * (x - 2 * v[0] + v[2])
-            by = 3 * (y - 2 * v[1] + v[3])
-            ax = dx - bx - mx
-            ay = dy - by - my
-        drag = min(d * 0.17, w * 0.84 + 1.5, 9) * j
-
-        def end(a):
-            return (
-                0.23 * w
-                if d < 13
-                else drag * (-0.79 if a < -0.71 else (0.23 if a < 0.26 else 2.12 * a))
-            )
-
-        start, stop = end(R[0]), end(R[1])
-        n = max(5, min(78, ceil(d / 4) + 3))
-        L = []
-        B = []
-        extra = []
-        weight = w * (0.93 + 0.13 * R[6]) * (0.88 if w > 5 else 1)
-        for i in range(n + 1):
-            r = i / n
-            t = r + ((start + stop) * r - start) / d
-            tx = (3 * ax * t + 2 * bx) * t + mx
-            ty = (3 * ay * t + 2 * by) * t + my
-            l = max(0.01, hypot(tx, ty))
-            nx = -ty / l
-            ny = tx / l
-            q = j * (
-                0.75 * R[2] * (1 - t)
-                + R[3] * 0.85 * t
-                + 4 * t * (1 - t) * R[4] * min(2.2, d * 0.021)
-                + 0.16 * sin(8 * t + R[5] * pi)
-            )
-            xx = x + t * (mx + t * (bx + t * ax)) + nx * q
-            yy = y + t * (my + t * (by + t * ay)) + ny * q
-            a = (
-                weight
-                * 0.5
-                * (1 + 0.18 * sin(5.7 * t + R[7] * pi) + 0.05 * sin(12 * t + R[8]))
-            )
-            if not i or i == n:
-                a *= 0.14 if d > 17 else 0.64
-            elif (i == 1 or i == n - 1) and n > 8:
-                a *= 0.77
-            L.append((xx + a * nx, yy + a * ny))
-            B.append((xx - a * nx, yy - a * ny))
-            if d > 25 and R[9] > 0.02 and 0.14 + R[10] * 0.12 < r < 0.83 + R[11] * 0.14:
-                e = (
-                    (1 if R[12] > 0 else -1)
-                    * j
-                    * (weight * 0.66 + 1.08 + 0.6 * sin(6 * t))
-                )
-                extra.append((xx + nx * e, yy + ny * e))
-        trace(L + B[::-1])
-        c.fill()
-        if len(extra) > 1 and w >= 2:
-            trace(extra)
-            c.set_line_width(min(1.35, 0.45 + 0.10 * w))
-            c.stroke()
-        if R[14] > 0.29 and d > 25 and w > 2:
-            a, b = L[-2]
-            trace(
-                [
-                    (a, b),
-                    (a - ny * min(10, d * 0.2) * j, b + nx * min(10, d * 0.2) * j),
-                    B[-2],
-                ]
-            )
-            c.fill()
-        x, y = u, h
+    matrix = (D * 6)(*c.get_matrix())
+    surf.flush()
+    if rear:
+        dll.markline(1)
+    try:
+        for seg, v in enumerate(ps[1:]):
+            if len(v) not in (2, 4, 6):
+                raise ValueError("Need a line, quadratic or cubic segment")
+            R = values(key * 7933 + count * 391 + seg * 4073 if not simple else 1)
+            dll.stroke(matrix, x, y, len(v), (D * 6)(*v), w, j, R, simple)
+            x, y = v[-2:]
+    finally:
+        if rear:
+            dll.markline(0)
+        surf.mark_dirty()
 
 
-def E(x, y, a, b=None, w=0):
+def E(x, y, a, b=None, w=0, join=None):
     b = a if b != None else a
     if w:
         with at(x, y):
@@ -214,6 +216,7 @@ def E(x, y, a, b=None, w=0):
                 w=w,
                 f=W,
                 j=0.7,
+                join=join,
             )
     elif min(a, b) > 0.01:
         with at(x, y, 0, a, sy=b):
@@ -239,39 +242,38 @@ def star(x, y, z):
 
 
 def legend(date, txt):
+    mid = canvas_width / 2
     with layer("date"):
-        label(date, 540, 77, 36)
+        label(date, mid, 77, 36)
         for i in [-1, 1]:
-            P((540 + 214 * i, 77), (540 + 328 * i, 77), w=2.7)
-            star(540 + 196 * i, 77, 6.5)
-        label(txt, 540, 969, min(49, 951 / len(txt)))
+            P((mid + 214 * i, 77), (mid + 328 * i, 77), w=2.7)
+            star(mid + 196 * i, 77, 6.5)
+        label(txt, mid, 969, min(49, 951 / len(txt)))
 
 
 # The same fibers affect the boundary of each stroke throughout the film.
-rng = np.random.default_rng(3019111)
-grain = rng.normal(0, 17, (1080, 1080))
-paper = np.clip(
-    141 + grain + rng.normal(0, 11, (540, 540)).repeat(2, 0).repeat(2, 1), 60, 223
-).astype("uint8")
+@lru_cache(2)
+def _paper(width):
+    rng = np.random.default_rng(3019111)
+    grain = rng.normal(0, 28, (1080, width))
+    fibers = rng.normal(0, 18, (540, width // 2)).repeat(2, 0).repeat(2, 1)
+    return np.clip(139 + grain + fibers, 58, 221).astype("uint8")
 
 
-def page(draw, t):
-    global c, key, count
+def page(draw, t, width=1080):
+    global c, key, count, surf, canvas_width, clip_rows
+    if width not in (1080, 1920):
+        raise ValueError("Use 1080 or 1920 for WIDTH")
+    canvas_width = width
+    clip_rows = (0, 1080)
     key = 103
     count = 0
-    # Opaque RGB surface for white knockouts
-    surf = ca.ImageSurface(ca.FORMAT_RGB24, 2160, 2160)
+    pixels = np.full((1080, width), 0xFFFFFFFF, dtype=np.uint32)
+    surf = ca.ImageSurface.create_for_data(
+        pixels.view(np.uint8), ca.FORMAT_RGB24, width, 1080
+    )
     c = ca.Context(surf)
-    c.scale(2, 2)
-    c.set_source_rgb(1, 1, 1)
-    c.paint()
-    c.set_line_join(1)
-    c.set_line_cap(1)
+    dll.sheet(pixels.ctypes.data, width, 1080)
     draw(t)
     surf.flush()
-    img = (
-        Image.frombuffer("RGB", (2160, 2160), surf.get_data(), "raw", "BGRX", 0, 1)
-        .getchannel("G")
-        .resize((1080, 1080), Image.Resampling.BOX)
-    )
-    return (np.asarray(img) > paper).astype("uint8") * 255
+    return ((pixels & 255) > _paper(width)).astype("uint8") * 255

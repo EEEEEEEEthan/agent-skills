@@ -12,9 +12,9 @@ def leg(hip, foot, bend=2):
     dy = foot[1] - hip[1]
     l = max(1, hypot(dx, dy))
     k = x + dy * bend / l, y - dx * bend / l
-    P(ler(hip, k, 0.7), k, ler(k, foot, 0.36), w=2.26)
+    P(hip, k, w=0)  # Reserve the stroke index without a second contour.
     limb(hip, k, foot, 5.86)
-    P(ler(k, foot, 0.73), foot, w=2.62, j=0.25)
+    P(k, foot, w=0)
 
 
 def arm(sh, g, side=1, l=46):
@@ -63,7 +63,7 @@ def helm(x, y, a=0, blink=0):
             f=W,
             w=3.7,
         )
-        P((-28, -9), (-24, -24, -8, -33), w=1.2)
+        P((-28, -9), (-24, -24, -8, -33), w=0)
         P((-10, -3), (-9, -24, 0, -39), w=1.6)
         P((3, -37), (12, -19, 11, -6), w=1.6)
         P((-35, -6), (-13, -10, 33, -6), (35, 2), (-1, 0, -34, 3), f=W, w=2.4)
@@ -296,6 +296,7 @@ def shield(x, y, a=0, z=1, hits=()):
             (-25, -70, 44, -60),
             (55, 5, 18, 68, 5, 97),
             (-35, 59, -55, 9, -48, -59),
+            join=(10, -12),
             f=W,
             w=4.5,
         )

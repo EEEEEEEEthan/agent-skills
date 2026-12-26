@@ -12,7 +12,7 @@ from PIL import Image
 from pen import page
 
 FPS = 24
-SIDE = 1080
+HEIGHT = 1080
 
 
 def load(path):
@@ -23,10 +23,13 @@ def load(path):
     n = round(module.DURATION * FPS)
     if n < 1 or not callable(module.draw):
         raise ValueError("Episode needs DURATION in seconds and draw(t)")
-    return module.draw, n
+    width = getattr(module, "WIDTH", 1080)
+    if type(width) is not int or width not in (1080, 1920):
+        raise ValueError("Use 1080 or 1920 for WIDTH")
+    return module.draw, n, width
 
 
-def verify(file, n, audio, expected):
+def verify(file, n, audio, expected, width):
     streams = json.loads(
         sp.check_output(
             ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(file)]
@@ -34,8 +37,8 @@ def verify(file, n, audio, expected):
     )["streams"]
     video = next(s for s in streams if s["codec_type"] == "video")
     if (video["width"], video["height"], video["avg_frame_rate"]) != (
-        SIDE,
-        SIDE,
+        width,
+        HEIGHT,
         "24/1",
     ) or abs(float(video["duration"]) - n / FPS) > 0.001:
         raise ValueError("Bad dimensions, rate or duration")
@@ -63,8 +66,8 @@ def verify(file, n, audio, expected):
         stdout=sp.PIPE,
     ) as p:
         for i in range(n):
-            data = p.stdout.read(SIDE * SIDE * 3)
-            if len(data) != SIDE * SIDE * 3:
+            data = p.stdout.read(width * HEIGHT * 3)
+            if len(data) != width * HEIGHT * 3:
                 raise ValueError(f"Short decode at {i}")
             digest.update(data)
         if p.stdout.read() or p.wait() or digest.digest() != expected:
@@ -72,11 +75,11 @@ def verify(file, n, audio, expected):
     print(f"Verified {n} frames at 24 fps. Decoded RGB SHA256 {digest.hexdigest()}")
 
 
-def render(draw, n, out, audio, master):
+def render(draw, n, out, audio, master, width):
     digest = hashlib.sha256()
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         dest = Path(tmp) / "film.mp4"
-        args = "ffmpeg -nostdin -v error -f rawvideo -pix_fmt gray -video_size 1080x1080 -framerate 24 -i pipe:0".split()
+        args = f"ffmpeg -nostdin -v error -f rawvideo -pix_fmt gray -video_size {width}x{HEIGHT} -framerate 24 -i pipe:0".split()
         if audio:
             args += [
                 "-i",
@@ -102,13 +105,13 @@ def render(draw, n, out, audio, master):
             args + ["-movflags", "+faststart", str(dest)], stdin=sp.PIPE
         ) as proc:
             for i in range(n):
-                im = Image.fromarray(page(draw, i / FPS))
+                im = Image.fromarray(page(draw, i / FPS, width))
                 digest.update(im.convert("RGB").tobytes())
                 proc.stdin.write(im.tobytes())
             proc.stdin.close()
             if proc.wait():
                 raise RuntimeError("Encoding failed")
-        verify(dest, n, audio, digest.digest())
+        verify(dest, n, audio, digest.digest(), width)
         dest.replace(out)
 
 
@@ -124,14 +127,14 @@ def main():
         p.error("Choose a fresh output path")
     if a.out.suffix.lower() != (".mp4" if a.still is None else ".png"):
         p.error("Use .png for --still and .mp4 for video")
-    draw, n = load(a.episode)
+    draw, n, width = load(a.episode)
     a.out.parent.mkdir(exist_ok=True, parents=True)
     if a.still is None:
-        render(draw, n, a.out, a.audio, a.master)
+        render(draw, n, a.out, a.audio, a.master, width)
     else:
         if not 0 <= a.still < n / FPS:
             p.error("Time outside episode")
-        Image.fromarray(page(draw, a.still)).convert(
+        Image.fromarray(page(draw, a.still, width)).convert(
             "1", dither=Image.Dither.NONE
         ).save(a.out)
     print(a.out)
